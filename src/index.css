@@ -1,0 +1,126 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    color-scheme: dark;
+    font-family: 'Inter', 'Segoe UI', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+
+    /* Neutral industrial CAD dark palette (restrained, non-AI aesthetic) */
+    --bg-app: #121519;
+    --bg-bar: #171b21;
+    --bg-panel: #1a1e24;
+    --bg-panel-alt: #15181e;
+    --bg-card: #1f242c;
+    --bg-card-hover: #252b35;
+    --bg-active: #1d2838;
+    --bg-stage: #13161b;
+    --bg-thumb: #14181e;
+    --bg-track: #262c36;
+
+    --border-subtle: #282e38;
+    --border-strong: #37404e;
+    --border-active: #3b82f6;
+
+    --text-primary: #eef1f5;
+    --text-secondary: #b7c0cd;
+    --text-muted: #8490a3;
+    --text-accent: #60a5fa;
+    --accent-solid: #2563eb;
+    --accent-solid-fg: #ffffff;
+
+    --alert-crit-bg: #26171a;
+    --alert-crit-border: #59262c;
+    --alert-crit-text: #f87171;
+    --alert-warn-bg: #251f15;
+    --alert-warn-border: #5c4620;
+    --alert-warn-text: #fbbf24;
+    --alert-ok-bg: #15231c;
+    --alert-ok-border: #224d38;
+    --alert-ok-text: #34d399;
+
+    --scroll-track: #161920;
+    --scroll-thumb: #323a47;
+    --scroll-thumb-hover: #465063;
+  }
+
+  :root[data-theme='light'] {
+    color-scheme: light;
+
+    /* Crisp technical drafting light mode (like CAD / Packet Tracer modern) */
+    --bg-app: #eef1f5;
+    --bg-bar: #ffffff;
+    --bg-panel: #f7f8fa;
+    --bg-panel-alt: #edf0f4;
+    --bg-card: #ffffff;
+    --bg-card-hover: #f1f4f8;
+    --bg-active: #e8f0fe;
+    --bg-stage: #e4e9f0;
+    --bg-thumb: #dfe5ee;
+    --bg-track: #dde2ea;
+
+    --border-subtle: #d3dae4;
+    --border-strong: #b4bfcf;
+    --border-active: #2563eb;
+
+    --text-primary: #111827;
+    --text-secondary: #374151;
+    --text-muted: #5b6575;
+    --text-accent: #1d4ed8;
+    --accent-solid: #2563eb;
+    --accent-solid-fg: #ffffff;
+
+    --alert-crit-bg: #fef2f2;
+    --alert-crit-border: #fca5a5;
+    --alert-crit-text: #b91c1c;
+    --alert-warn-bg: #fffbeb;
+    --alert-warn-border: #fcd34d;
+    --alert-warn-text: #b45309;
+    --alert-ok-bg: #ecfdf5;
+    --alert-ok-border: #6ee7b7;
+    --alert-ok-text: #047857;
+
+    --scroll-track: #edf0f4;
+    --scroll-thumb: #c0cad8;
+    --scroll-thumb-hover: #9aa7ba;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: var(--bg-app);
+    color: var(--text-primary);
+  }
+}
+
+.font-mono-num {
+  font-family: 'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Keep light/dark theme switches instantaneous without transition-colors desync */
+html.theme-switching *,
+html.theme-switching *::before,
+html.theme-switching *::after {
+  transition: none !important;
+}
+
+.workshop-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.workshop-scroll::-webkit-scrollbar-track {
+  background: var(--scroll-track);
+}
+
+.workshop-scroll::-webkit-scrollbar-thumb {
+  background: var(--scroll-thumb);
+  border-radius: 2px;
+}
+
+.workshop-scroll::-webkit-scrollbar-thumb:hover {
+  background: var(--scroll-thumb-hover);
+}
