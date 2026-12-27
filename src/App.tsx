@@ -11,6 +11,11 @@ import { DEFAULT_BUILD } from './data/presets';
 import { PROJECT_META } from './data/projectMeta';
 import { simulateLaptopBuild } from './engine/laptopSimulator';
 import { simulateBuild } from './engine/simulator';
+import {
+  GPU_PROFILE_STORAGE_KEY,
+  GpuPerformanceProfile,
+  getInitialGpuProfile,
+} from './three/gpuProfile';
 import { BuildConfig, ComponentCategoryId, DeviceMode } from './types/hardware';
 import { copyTextToClipboard, formatBuildSummary } from './utils/exportBuild';
 
@@ -46,8 +51,27 @@ export default function App() {
   const [showAirflow, setShowAirflow] = useState(true);
   const [showGlass, setShowGlass] = useState(true);
   const [statsCollapsed, setStatsCollapsed] = useState(false);
+  const [gpuProfileState, setGpuProfileState] = useState<{
+    profile: GpuPerformanceProfile;
+    autoDetected: boolean;
+  }>(() => {
+    const initial = getInitialGpuProfile();
+    return { profile: initial.profile, autoDetected: initial.autoDetected };
+  });
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
+
+  const handleTogglePerformanceProfile = useCallback(() => {
+    setGpuProfileState((prev) => {
+      const next: GpuPerformanceProfile = prev.profile === 'eco' ? 'high' : 'eco';
+      try {
+        window.localStorage.setItem(GPU_PROFILE_STORAGE_KEY, next);
+      } catch {
+        // ignore storage errors
+      }
+      return { profile: next, autoDetected: false };
+    });
+  }, []);
 
   const activeConfig = deviceMode === 'laptop' ? laptopConfig : desktopConfig;
   const presets = useMemo(() => getPresetsForMode(deviceMode), [deviceMode]);
@@ -314,11 +338,14 @@ export default function App() {
             showGlass={showGlass}
             statsCollapsed={statsCollapsed}
             theme={theme}
+            performanceProfile={gpuProfileState.profile}
+            gpuAutoDetected={gpuProfileState.autoDetected}
             onSelectComponent={handleSelectCategory}
             onToggleExploded={() => setExploded((v) => !v)}
             onToggleAirflow={() => setShowAirflow((v) => !v)}
             onToggleGlass={() => setShowGlass((v) => !v)}
             onToggleStatsCollapsed={() => setStatsCollapsed((v) => !v)}
+            onTogglePerformanceProfile={handleTogglePerformanceProfile}
           />
         </div>
 

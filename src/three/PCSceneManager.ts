@@ -30,6 +30,12 @@ import {
   buildLaptopStorageAssembly,
 } from './laptopBuilders';
 import { createContactShadowTexture, createFloorGridTexture } from './textures';
+import {
+  GpuPerformanceProfile,
+  detectGpuPerformanceProfile,
+} from './gpuProfile';
+
+export type { GpuPerformanceProfile } from './gpuProfile';
 
 export interface HoverInfo {
   id: ComponentCategoryId;
@@ -40,7 +46,17 @@ export interface HoverInfo {
 export interface PCSceneCallbacks {
   onSelect: (id: ComponentCategoryId) => void;
   onHover: (info: HoverInfo | null) => void;
+  onContextLost?: () => void;
+  onContextRestored?: () => void;
 }
+
+const ECO_MAX_PIXEL_RATIO = 1.25;
+const HIGH_MAX_PIXEL_RATIO = 1.5;
+const ECO_SHADOW_MAP_SIZE = 512;
+const HIGH_SHADOW_MAP_SIZE = 1024;
+// ~30 fps cap on 60/90/120 Hz displays without skipping into 20 fps due to rAF jitter
+const ECO_MIN_FRAME_MS = 30;
+const PMREM_CUBE_SIZE = 256;
 
 interface AirflowCurveSpec {
   curve: THREE.CatmullRomCurve3;
@@ -79,7 +95,9 @@ export class PCSceneManager {
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
   private controls: OrbitControls;
-  private pmremEnv: THREE.WebGLRenderTarget;
+  private pmremEnv: THREE.WebGLRenderTarget | null = null;
+  private envInitTimer: number | null = null;
+  private performanceProfile: GpuPerformanceProfile;
 
   private pcRoot = new THREE.Group();
   private parts: Partial<Record<ComponentCategoryId, BuiltPart>> = {};
@@ -87,6 +105,7 @@ export class PCSceneManager {
   private floorMesh!: THREE.Mesh;
   private contactShadowMesh!: THREE.Mesh;
   private hemiLight!: THREE.HemisphereLight;
+  private keyLight!: THREE.DirectionalLight;
   private currentTheme: 'dark' | 'light' = 'dark';
   private deviceMode: DeviceMode = 'desktop';
 
@@ -104,6 +123,12 @@ export class PCSceneManager {
   private laptopAirflowCurves: AirflowCurveSpec[] = [];
   private airflowMesh!: THREE.InstancedMesh;
   private airflowDummy = new THREE.Object3D();
+  private readonly airflowCoolColor = new THREE.Color(0x38bdf8);
+  private readonly airflowWarmColor = new THREE.Color(0xf59e0b);
+  private readonly airflowHotColor = new THREE.Color(0xef4444);
+  private readonly airflowTmpColor = new THREE.Color();
+  private readonly airflowPos = new THREE.Vector3();
+  private readonly airflowLookPt = new THREE.Vector3();
   private airflowCountPerCurve = 6;
   private airflowVisible = true;
   private caseTierIndex = 1;
@@ -119,11 +144,14 @@ export class PCSceneManager {
   private explodeProgress = 0;
   private camAnimGoal: { pos: THREE.Vector3; target: THREE.Vector3 } | null = null;
 
-  // Interaction
+  // Interaction & render lifecycle
   private raycaster = new THREE.Raycaster();
   private pointerNdc = new THREE.Vector2();
   private downPoint = { x: 0, y: 0 };
   private isDisposed = false;
+  private isPaused = false;
+  private isContextLost = false;
+  private forceNextFrame = true;
   private rafId = 0;
   private lastFrameMs = performance.now();
   private elapsedSeconds = 0;
@@ -132,22 +160,28 @@ export class PCSceneManager {
   constructor(
     container: HTMLElement,
     callbacks: PCSceneCallbacks,
-    initialTheme: 'dark' | 'light' = 'dark'
+    initialTheme: 'dark' | 'light' = 'dark',
+    initialProfile?: GpuPerformanceProfile
   ) {
     this.container = container;
     this.callbacks = callbacks;
     this.currentTheme = initialTheme;
+    this.performanceProfile = initialProfile ?? detectGpuPerformanceProfile().profile;
+    this.isPaused = typeof document !== 'undefined' && document.hidden;
 
+    const isEco = this.performanceProfile === 'eco';
     const width = Math.max(container.clientWidth, 320);
     const height = Math.max(container.clientHeight, 320);
 
-    // 1. Renderer
+    // 1. Renderer (adaptive powerPreference & capped pixelRatio for iGPU stability)
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
-      powerPreference: 'high-performance',
+      powerPreference: isEco ? 'default' : 'high-performance',
       alpha: false,
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setPixelRatio(
+      Math.min(window.devicePixelRatio || 1, isEco ? ECO_MAX_PIXEL_RATIO : HIGH_MAX_PIXEL_RATIO)
+    );
     this.renderer.setSize(width, height);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -162,12 +196,7 @@ export class PCSceneManager {
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(bgHex);
     this.scene.fog = new THREE.Fog(bgHex, 13, 28);
-
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.pmremEnv = pmrem.fromScene(new RoomEnvironment(), 0.04);
-    this.scene.environment = this.pmremEnv.texture;
     this.scene.environmentIntensity = isLight ? 0.72 : 0.62;
-    pmrem.dispose();
 
     // 3. Camera & OrbitControls
     this.camera = new THREE.PerspectiveCamera(38, width / height, 0.1, 60);
@@ -176,7 +205,7 @@ export class PCSceneManager {
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.target.copy(DEFAULT_TARGET);
     this.controls.enableDamping = true;
-    this.controls.dampingFactor = 0.06;
+    this.controls.dampingFactor = isEco ? 0.1 : 0.06;
     this.controls.enablePan = true;
     this.controls.minDistance = 3.2;
     this.controls.maxDistance = 13.5;
@@ -216,18 +245,24 @@ export class PCSceneManager {
     // 7. Thermal Airflow Particle Streamlines
     this.initAirflowSystem();
 
-    // 8. Events & ResizeObserver
+    // 8. Events, Visibility Pause, WebGL Context Resilience & ResizeObserver
     const dom = this.renderer.domElement;
     dom.addEventListener('pointermove', this.handlePointerMove);
     dom.addEventListener('pointerdown', this.handlePointerDown);
     dom.addEventListener('pointerup', this.handlePointerUp);
     dom.addEventListener('pointerleave', this.handlePointerLeave);
+    dom.addEventListener('webglcontextlost', this.handleContextLost, false);
+    dom.addEventListener('webglcontextrestored', this.handleContextRestored, false);
+    document.addEventListener('visibilitychange', this.handleVisibilityChange);
 
     this.resizeObserver = new ResizeObserver(() => this.handleResize());
     this.resizeObserver.observe(container);
 
-    // Start render loop
-    this.animate();
+    // Defer lightweight RoomEnvironment PMREM slightly so initial compile & PMREM do not spike iGPU together
+    if (!this.isPaused) {
+      this.scheduleEnvironmentBuild(isEco ? 120 : 16);
+      this.startLoop();
+    }
   }
 
   private setupLightingAndStage(): void {
@@ -240,19 +275,22 @@ export class PCSceneManager {
     this.scene.add(this.hemiLight);
 
     // Primary soft studio key light (front-top-right)
-    const key = new THREE.DirectionalLight(0xfffaf3, 2.05);
-    key.position.set(5.2, 7.6, 6.8);
-    key.castShadow = true;
-    key.shadow.mapSize.set(2048, 2048);
-    key.shadow.camera.near = 1;
-    key.shadow.camera.far = 22;
+    const isEco = this.performanceProfile === 'eco';
+    const shadowSize = isEco ? ECO_SHADOW_MAP_SIZE : HIGH_SHADOW_MAP_SIZE;
+    this.keyLight = new THREE.DirectionalLight(0xfffaf3, 2.05);
+    this.keyLight.position.set(5.2, 7.6, 6.8);
+    this.keyLight.castShadow = true;
+    this.keyLight.shadow.mapSize.set(shadowSize, shadowSize);
+    this.keyLight.shadow.camera.near = 1;
+    this.keyLight.shadow.camera.far = 22;
     const d = 4.6;
-    key.shadow.camera.left = -d;
-    key.shadow.camera.right = d;
-    key.shadow.camera.top = d;
-    key.shadow.camera.bottom = -d;
-    key.shadow.bias = -0.0004;
-    this.scene.add(key);
+    this.keyLight.shadow.camera.left = -d;
+    this.keyLight.shadow.camera.right = d;
+    this.keyLight.shadow.camera.top = d;
+    this.keyLight.shadow.camera.bottom = -d;
+    this.keyLight.shadow.bias = -0.0004;
+    this.keyLight.shadow.normalBias = isEco ? 0.02 : 0.012;
+    this.scene.add(this.keyLight);
 
     // Cool fill light illuminating internal motherboard & components cleanly
     const fill = new THREE.DirectionalLight(0xbfdbfe, 0.96);
@@ -315,6 +353,70 @@ export class PCSceneManager {
     const accentHex = isLight ? 0x2563eb : 0x3b82f6;
     this.guideMaterial.color.setHex(accentHex);
     (this.selectedBoxHelper.material as THREE.LineBasicMaterial).color.setHex(accentHex);
+    this.forceNextFrame = true;
+  }
+
+  private scheduleEnvironmentBuild(delayMs: number): void {
+    if (this.envInitTimer !== null) {
+      window.clearTimeout(this.envInitTimer);
+      this.envInitTimer = null;
+    }
+    if (this.isDisposed || this.isPaused || this.isContextLost) return;
+    if (delayMs <= 0) {
+      this.buildEnvironment();
+      return;
+    }
+    this.envInitTimer = window.setTimeout(() => {
+      this.envInitTimer = null;
+      this.buildEnvironment();
+    }, delayMs);
+  }
+
+  private buildEnvironment(): void {
+    if (this.isDisposed || this.isPaused || this.isContextLost) return;
+    const isEco = this.performanceProfile === 'eco';
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    const roomEnv = new RoomEnvironment();
+    try {
+      // In eco mode, sigma=0 skips the extra 6-face 20-sample Gaussian blur pass while keeping metallic IBL crisp
+      const nextEnv = pmrem.fromScene(roomEnv, isEco ? 0 : 0.04, 0.1, 100, {
+        size: PMREM_CUBE_SIZE,
+      });
+      this.pmremEnv?.dispose();
+      this.pmremEnv = nextEnv;
+      this.scene.environment = nextEnv.texture;
+      this.scene.environmentIntensity = this.currentTheme === 'light' ? 0.72 : 0.62;
+      this.forceNextFrame = true;
+    } finally {
+      roomEnv.dispose();
+      pmrem.dispose();
+    }
+  }
+
+  public getPerformanceProfile(): GpuPerformanceProfile {
+    return this.performanceProfile;
+  }
+
+  public setPerformanceProfile(profile: GpuPerformanceProfile): void {
+    if (this.performanceProfile === profile || this.isDisposed) return;
+    this.performanceProfile = profile;
+    const isEco = profile === 'eco';
+
+    this.controls.dampingFactor = isEco ? 0.1 : 0.06;
+
+    const shadowSize = isEco ? ECO_SHADOW_MAP_SIZE : HIGH_SHADOW_MAP_SIZE;
+    this.keyLight.shadow.normalBias = isEco ? 0.02 : 0.012;
+    if (this.keyLight.shadow.mapSize.x !== shadowSize) {
+      this.keyLight.shadow.mapSize.set(shadowSize, shadowSize);
+      this.keyLight.shadow.dispose();
+      this.keyLight.shadow.map = null;
+      this.keyLight.shadow.mapPass = null;
+      this.keyLight.shadow.needsUpdate = true;
+      this.renderer.shadowMap.needsUpdate = true;
+    }
+
+    this.handleResize();
+    this.forceNextFrame = true;
   }
 
   private initAirflowSystem(): void {
@@ -715,6 +817,7 @@ export class PCSceneManager {
     this.applyGlassVisibility();
     this.applyExplodedPositions(this.explodeProgress);
     this.refreshHighlights();
+    this.forceNextFrame = true;
   }
 
   private replacePart(id: ComponentCategoryId, built: BuiltPart): void {
@@ -759,31 +862,37 @@ export class PCSceneManager {
     if (this.selectedId === id) return;
     this.selectedId = id;
     this.refreshHighlights();
+    this.forceNextFrame = true;
   }
 
   public setExploded(exploded: boolean): void {
     this.targetExplode = exploded ? 1 : 0;
     this.camAnimGoal = this.getDefaultCam();
+    this.forceNextFrame = true;
   }
 
   public setShowAirflow(show: boolean): void {
     this.airflowVisible = show;
     this.airflowMesh.visible = show;
+    this.forceNextFrame = true;
   }
 
   public setShowGlass(show: boolean): void {
     this.showGlass = show;
     this.applyGlassVisibility();
+    this.forceNextFrame = true;
   }
 
   public setHorizontalOffset(px: number): void {
     if (this.horizontalOffsetPx === px) return;
     this.horizontalOffsetPx = px;
     this.applyCameraProjection();
+    this.forceNextFrame = true;
   }
 
   public resetCamera(): void {
     this.camAnimGoal = this.getDefaultCam();
+    this.forceNextFrame = true;
   }
 
   private applyGlassVisibility(): void {
@@ -956,6 +1065,7 @@ export class PCSceneManager {
     if (hitId !== this.hoveredId) {
       this.hoveredId = hitId;
       this.refreshHighlights();
+      this.forceNextFrame = true;
     }
 
     this.renderer.domElement.style.cursor = hitId ? 'pointer' : 'grab';
@@ -984,6 +1094,7 @@ export class PCSceneManager {
     if (hitId) {
       this.selectedId = hitId;
       this.refreshHighlights();
+      this.forceNextFrame = true;
       this.callbacks.onSelect(hitId);
     }
   };
@@ -992,6 +1103,7 @@ export class PCSceneManager {
     if (this.hoveredId !== null) {
       this.hoveredId = null;
       this.refreshHighlights();
+      this.forceNextFrame = true;
       this.callbacks.onHover(null);
     }
   };
@@ -1015,12 +1127,98 @@ export class PCSceneManager {
   }
 
   private handleResize(): void {
-    if (this.isDisposed) return;
+    if (this.isDisposed || this.isContextLost) return;
     const w = Math.max(this.container.clientWidth, 200);
     const h = Math.max(this.container.clientHeight, 200);
+    const maxDpr =
+      this.performanceProfile === 'eco' ? ECO_MAX_PIXEL_RATIO : HIGH_MAX_PIXEL_RATIO;
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
     this.applyCameraProjection();
     this.renderer.setSize(w, h);
+    this.forceNextFrame = true;
   }
+
+  private startLoop(): void {
+    if (this.isDisposed || this.isPaused || this.isContextLost || this.rafId !== 0) return;
+    this.lastFrameMs = performance.now();
+    this.rafId = requestAnimationFrame(this.animate);
+  }
+
+  private stopLoop(): void {
+    if (this.rafId !== 0) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = 0;
+    }
+  }
+
+  private handleVisibilityChange = (): void => {
+    if (this.isDisposed) return;
+    if (document.hidden) {
+      this.isPaused = true;
+      this.stopLoop();
+      if (this.envInitTimer !== null) {
+        window.clearTimeout(this.envInitTimer);
+        this.envInitTimer = null;
+      }
+      return;
+    }
+
+    this.isPaused = false;
+    this.lastFrameMs = performance.now();
+    this.forceNextFrame = true;
+    if (!this.pmremEnv && !this.isContextLost) {
+      this.scheduleEnvironmentBuild(this.performanceProfile === 'eco' ? 120 : 16);
+    }
+    this.startLoop();
+  };
+
+  private handleContextLost = (e: Event): void => {
+    e.preventDefault();
+    this.isContextLost = true;
+    this.stopLoop();
+    if (this.envInitTimer !== null) {
+      window.clearTimeout(this.envInitTimer);
+      this.envInitTimer = null;
+    }
+    this.callbacks.onContextLost?.();
+  };
+
+  private handleContextRestored = (): void => {
+    if (this.isDisposed) return;
+    this.isContextLost = false;
+
+    this.pmremEnv?.dispose();
+    this.pmremEnv = null;
+    this.scene.environment = null;
+
+    this.keyLight.shadow.dispose();
+    this.keyLight.shadow.map = null;
+    this.keyLight.shadow.mapPass = null;
+    this.keyLight.shadow.needsUpdate = true;
+    this.renderer.shadowMap.needsUpdate = true;
+
+    // Flag all procedural CanvasTextures and materials for re-upload onto the fresh GL context
+    this.scene.traverse((obj) => {
+      if (obj instanceof THREE.Mesh) {
+        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+        for (const m of mats) {
+          if (!m) continue;
+          const std = m as THREE.MeshStandardMaterial;
+          if (std.map) std.map.needsUpdate = true;
+          m.needsUpdate = true;
+        }
+      }
+    });
+
+    this.handleResize();
+    this.callbacks.onContextRestored?.();
+
+    if (!this.isPaused) {
+      this.scheduleEnvironmentBuild(this.performanceProfile === 'eco' ? 120 : 16);
+      this.forceNextFrame = true;
+      this.startLoop();
+    }
+  };
 
   private updateAirflow(elapsed: number): void {
     if (!this.airflowVisible) return;
@@ -1029,12 +1227,12 @@ export class PCSceneManager {
     const speedFactor = sim ? sim.fanSpeedFactor : 1.0;
     const thermalRatio = sim ? sim.thermalRatio : 0.35;
 
-    const coolColor = new THREE.Color(0x38bdf8);
-    const warmColor = new THREE.Color(0xf59e0b);
-    const hotColor = new THREE.Color(0xef4444);
-    const tmpColor = new THREE.Color();
-    const pos = new THREE.Vector3();
-    const lookPt = new THREE.Vector3();
+    const coolColor = this.airflowCoolColor;
+    const warmColor = this.airflowWarmColor;
+    const hotColor = this.airflowHotColor;
+    const tmpColor = this.airflowTmpColor;
+    const pos = this.airflowPos;
+    const lookPt = this.airflowLookPt;
 
     const activeCurves =
       this.deviceMode === 'laptop' ? this.laptopAirflowCurves : this.desktopAirflowCurves;
@@ -1098,12 +1296,22 @@ export class PCSceneManager {
     }
   }
 
-  private animate = (): void => {
-    if (this.isDisposed) return;
+  private animate = (nowMs: number): void => {
+    this.rafId = 0;
+    if (this.isDisposed || this.isPaused || this.isContextLost) return;
     this.rafId = requestAnimationFrame(this.animate);
 
-    const nowMs = performance.now();
-    const dt = Math.min((nowMs - this.lastFrameMs) / 1000, 0.05);
+    const elapsedMs = Math.max(0, nowMs - this.lastFrameMs);
+    if (
+      !this.forceNextFrame &&
+      this.performanceProfile === 'eco' &&
+      elapsedMs < ECO_MIN_FRAME_MS
+    ) {
+      return;
+    }
+    this.forceNextFrame = false;
+
+    const dt = Math.min(elapsedMs / 1000, 0.05);
     this.lastFrameMs = nowMs;
     this.elapsedSeconds += dt;
     const elapsed = this.elapsedSeconds;
@@ -1142,23 +1350,32 @@ export class PCSceneManager {
     // 4. Update dynamic thermal airflow streamlines
     this.updateAirflow(elapsed);
 
-    this.controls.update();
+    this.controls.update(dt);
     this.renderer.render(this.scene, this.camera);
   };
 
   public dispose(): void {
     this.isDisposed = true;
-    cancelAnimationFrame(this.rafId);
+    this.stopLoop();
+    if (this.envInitTimer !== null) {
+      window.clearTimeout(this.envInitTimer);
+      this.envInitTimer = null;
+    }
     this.resizeObserver.disconnect();
+    document.removeEventListener('visibilitychange', this.handleVisibilityChange);
 
     const dom = this.renderer.domElement;
     dom.removeEventListener('pointermove', this.handlePointerMove);
     dom.removeEventListener('pointerdown', this.handlePointerDown);
     dom.removeEventListener('pointerup', this.handlePointerUp);
     dom.removeEventListener('pointerleave', this.handlePointerLeave);
+    dom.removeEventListener('webglcontextlost', this.handleContextLost, false);
+    dom.removeEventListener('webglcontextrestored', this.handleContextRestored, false);
 
     this.controls.dispose();
-    this.pmremEnv.dispose();
+    this.pmremEnv?.dispose();
+    this.pmremEnv = null;
+    this.keyLight.shadow.dispose();
     this.guideMaterial.dispose();
     disposeObject(this.scene);
     this.renderer.dispose();

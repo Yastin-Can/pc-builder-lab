@@ -5,12 +5,17 @@ import {
   EyeOff,
   Flame,
   Layers,
+  Leaf,
   RotateCcw,
   Wind,
   Zap,
 } from 'lucide-react';
 import { getCategoryForMode, getPartForMode } from '../data/deviceLookup';
-import { HoverInfo, PCSceneManager } from '../three/PCSceneManager';
+import {
+  GpuPerformanceProfile,
+  HoverInfo,
+  PCSceneManager,
+} from '../three/PCSceneManager';
 import {
   BuildConfig,
   ComponentCategoryId,
@@ -35,11 +40,14 @@ interface Viewport3DProps {
   showGlass: boolean;
   statsCollapsed: boolean;
   theme: 'dark' | 'light';
+  performanceProfile: GpuPerformanceProfile;
+  gpuAutoDetected: boolean;
   onSelectComponent: (id: ComponentCategoryId) => void;
   onToggleExploded: () => void;
   onToggleAirflow: () => void;
   onToggleGlass: () => void;
   onToggleStatsCollapsed: () => void;
+  onTogglePerformanceProfile: () => void;
 }
 
 export function Viewport3D({
@@ -56,11 +64,14 @@ export function Viewport3D({
   showGlass,
   statsCollapsed,
   theme,
+  performanceProfile,
+  gpuAutoDetected,
   onSelectComponent,
   onToggleExploded,
   onToggleAirflow,
   onToggleGlass,
   onToggleStatsCollapsed,
+  onTogglePerformanceProfile,
 }: Viewport3DProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const managerRef = useRef<PCSceneManager | null>(null);
@@ -68,8 +79,10 @@ export function Viewport3D({
   onSelectRef.current = onSelectComponent;
 
   const initialThemeRef = useRef(theme);
+  const initialProfileRef = useRef(performanceProfile);
   const [hoverInfo, setHoverInfo] = useState<HoverInfo | null>(null);
   const [webglError, setWebglError] = useState<string | null>(null);
+  const [contextLost, setContextLost] = useState(false);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -81,8 +94,11 @@ export function Viewport3D({
         {
           onSelect: (id) => onSelectRef.current(id),
           onHover: (info) => setHoverInfo(info),
+          onContextLost: () => setContextLost(true),
+          onContextRestored: () => setContextLost(false),
         },
-        initialThemeRef.current
+        initialThemeRef.current,
+        initialProfileRef.current
       );
       managerRef.current = manager;
       return () => {
@@ -124,6 +140,10 @@ export function Viewport3D({
   }, [theme]);
 
   useEffect(() => {
+    managerRef.current?.setPerformanceProfile(performanceProfile);
+  }, [performanceProfile]);
+
+  useEffect(() => {
     managerRef.current?.setHorizontalOffset(statsCollapsed ? 0 : -168);
   }, [statsCollapsed]);
 
@@ -145,6 +165,19 @@ export function Viewport3D({
               Error al cargar WebGL
             </p>
             <p className="mt-1 text-xs text-[var(--text-secondary)]">{webglError}</p>
+          </div>
+        </div>
+      )}
+
+      {!webglError && contextLost && (
+        <div className="absolute inset-0 z-20 flex items-center justify-center bg-[var(--bg-stage)]/90 p-6 text-center">
+          <div className="max-w-sm border border-[var(--border-strong)] bg-[var(--bg-bar)] px-4 py-3">
+            <p className="text-xs font-semibold text-[var(--text-primary)]">
+              Contexto gráfico WebGL reiniciado
+            </p>
+            <p className="mt-1 text-[11px] text-[var(--text-secondary)]">
+              Recuperando la vista 3D automáticamente…
+            </p>
           </div>
         </div>
       )}
@@ -338,6 +371,32 @@ export function Viewport3D({
           >
             <RotateCcw className="h-3.5 w-3.5 shrink-0" />
             <span className="hidden xl:inline">Centrar</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onTogglePerformanceProfile}
+            aria-pressed={performanceProfile === 'eco'}
+            aria-label={
+              performanceProfile === 'eco'
+                ? 'Modo 3D liviano activo. Cambiar a modo normal'
+                : 'Modo 3D normal activo. Cambiar a modo liviano'
+            }
+            title={
+              performanceProfile === 'eco'
+                ? `Modo liviano activo${gpuAutoDetected ? ' (auto)' : ''}: 30 fps y sombras ligeras para GPUs integradas — clic para modo normal`
+                : 'Modo normal activo: 60 fps y sombras 1024px — clic para modo liviano (menor uso de GPU)'
+            }
+            className={`flex h-8 cursor-pointer items-center gap-1 border px-2 text-[11.5px] font-medium transition-colors ${
+              performanceProfile === 'eco'
+                ? 'border-[var(--border-active)] bg-[var(--bg-active)] text-[var(--text-accent)]'
+                : 'border-[var(--border-subtle)] bg-[var(--bg-bar)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <Leaf className="h-3.5 w-3.5 shrink-0" />
+            <span className="hidden 2xl:inline">
+              {performanceProfile === 'eco' ? 'Liviano' : 'Normal'}
+            </span>
           </button>
         </div>
       </div>
